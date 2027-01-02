@@ -28,3 +28,18 @@ test('The Blink card sends the preview and its image to a new tab', () => {
   assert.match(viewer, /link\.target = '_blank'/)
   assert.match(viewer, /image\.target = '_blank'/)
 })
+
+// A demo directory is served at /<name>/, so the catalog short link may only
+// claim the bare /<name> path. Putting the name in the short-link alternation
+// sends /<name>/ into the landing page and breaks every embed of that demo.
+test('Embedded demos are exempt from the catalog short links', () => {
+  const cfg = JSON.parse(readFileSync(new URL('../../vercel.json', import.meta.url), 'utf8'))
+  const short = cfg.redirects.find(rule => /^\/:project\(/.test(rule.source))
+  const names = short.source.slice(short.source.indexOf('(') + 1, short.source.indexOf(')')).split('|')
+  const html = read('index.html')
+  const demos = [...html.matchAll(/href="\/([a-z0-9-]+)\/" target="_blank"/g)].map(m => m[1])
+  assert.ok(demos.length >= 5, 'the page still embeds its demos')
+  for (const name of demos) {
+    assert.ok(!names.includes(name), `${name} is served at /${name}/ but the short links claim it`)
+  }
+})
