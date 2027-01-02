@@ -1044,9 +1044,10 @@ export function dyeSpacing(aspect) {
     return Math.min(DYE_Z_SPACING, dyeXSpacing(aspect));
 }
 /**
- * The eight liquids. They start on a ring around the centre, never overlap (`min = (r_a + r_b) *
- * 0.9`), bounce off the pond edges and are stirred by the same pointer events that splash the
- * surface: a tap pushes radially, a drag pushes along the drag direction.
+ * The eight liquids. They start on a ring around the centre, overlap freely (`min = (r_a + r_b) *
+ * 0.35`, a weak core so the edges never collapse onto each other while the bodies interpenetrate
+ * and the fragment mixes them), bounce off the pond edges and are stirred by the same pointer
+ * events that splash the surface: a tap pushes radially, a drag pushes along the drag direction.
  */
 export class DyePool {
     liquids;
@@ -1134,7 +1135,9 @@ export class DyePool {
                 blob.vz = -Math.abs(blob.vz) * 0.5;
             }
         }
-        // Soft repulsion: two liquids never overlap, and every pair is pushed apart half each.
+        // Soft core repulsion: a pair closer than `(r_a + r_b) * 0.35` is pushed apart half each. The
+        // radius sum is `0.92`, so `0.322` leaves the two bodies deeply interpenetrating: wide mixed
+        // zones for the shader's top-3 blend, and no packing jam that would freeze a tap.
         for (let i = 0; i < this.liquids.length; i += 1) {
             for (let j = i + 1; j < this.liquids.length; j += 1) {
                 const a = this.liquids[i];
@@ -1142,7 +1145,7 @@ export class DyePool {
                 const dx = b.x - a.x;
                 const dz = b.z - a.z;
                 const distance = Math.hypot(dx, dz);
-                const min = (a.r + b.r) * 0.9;
+                const min = (a.r + b.r) * 0.35;
                 if (distance < min && distance > 1e-6) {
                     const push = (min - distance) * 0.5;
                     const ux = dx / distance;

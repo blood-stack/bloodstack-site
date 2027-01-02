@@ -421,11 +421,11 @@ void main() {
 `;
 /**
  * Dye mode (card `dye-renderer`): the whole canvas is the top-down pond, so the vertex shader maps
- * world `x`,`z` straight to clip space (no camera matrices) and the fragment paints eight
- * immiscible liquids by nearest normalized blob distance. The ripple bends the dye boundary through
- * `n.xz`, the seam between two liquids is a thin dark line, and Fresnel plus one sharp specular put
- * water sheen over the dye. Colours are the card's palette written in display space, so there is no
- * tone map.
+ * world `x`,`z` straight to clip space (no camera matrices) and the fragment blends the eight
+ * overlapping liquids by a normalised top-3 weight mix. The ripple bends the dye through `n.xz`,
+ * the meeting of two liquids is a soft `8%` marbling line rather than a seam, and Fresnel plus one
+ * sharp specular put water sheen over the dye. Colours are the card's palette written in display
+ * space, so there is no tone map.
  */
 export const DYE_VERTEX = `${VERSION}precision highp float;
 
@@ -458,34 +458,59 @@ uniform vec3 uCol[8];       // display-space palette colour per liquid
 
 out vec4 fragColor;
 
+/**
+ * The dyed pool blends, it never picks. Each liquid's weight is w = pow(max(0, 1 - d^2), 2) over
+ * its normalized distance d = |p - centre| / r; the three largest weights are kept and normalised
+ * to sum 1, and the colour is the RGB sum of those weights: navy beside amber reads green where
+ * they overlap, so no pixel snaps to one liquid. Where the top two weights are within 0.12 of
+ * each other the blend darkens by 8 per cent, a soft marbling line rather than a hard seam.
+ */
 vec3 dyeAt(vec2 p) {
-  float d1 = 1e9;
-  float d2 = 1e9;
+  float w1 = 0.0;
+  float w2 = 0.0;
+  float w3 = 0.0;
   int i1 = 0;
+  int i2 = 0;
+  int i3 = 0;
+  float nearest = 1e9;
+  int iNearest = 0;
   for (int i = 0; i < 8; i += 1) {
     vec2 d = p - uBlob[i].xy;
     float q = length(d) / uBlob[i].z;
-    if (q < d1) {
-      d1 = q;
+    if (q < nearest) {
+      nearest = q;
+      iNearest = i;
+    }
+    float linear = max(0.0, 1.0 - q * q);
+    float w = linear * linear;
+    if (w > w1) {
+      w3 = w2;
+      i3 = i2;
+      w2 = w1;
+      i2 = i1;
+      w1 = w;
       i1 = i;
+    } else if (w > w2) {
+      w3 = w2;
+      i3 = i2;
+      w2 = w;
+      i2 = i;
+    } else if (w > w3) {
+      w3 = w;
+      i3 = i;
     }
   }
-  for (int i = 0; i < 8; i += 1) {
-    if (i == i1) {
-      continue;
-    }
-    vec2 d = p - uBlob[i].xy;
-    float q = length(d) / uBlob[i].z;
-    if (q < d2) {
-      d2 = q;
-    }
+  float sum = w1 + w2 + w3;
+  if (!(sum > 0.0)) {
+    // Every weight is zero: the nearest liquid still owns the pixel.
+    return uCol[iNearest];
   }
-  vec3 base = uCol[i1];
-  // Each liquid keeps its colour, darker toward its own edge.
-  vec3 col = base * (0.80 + 0.26 * clamp(d1, 0.0, 1.0));
-  // The seam where two liquids meet: no blending, just a thin dark line.
-  float seam = smoothstep(0.0, 0.05, d2 - d1);
-  return col * mix(0.38, 1.0, seam);
+  // Real RGB blend of the strongest three, normalised so the mix keeps the palette's vibrancy.
+  vec3 col = (uCol[i1] * w1 + uCol[i2] * w2 + uCol[i3] * w3) / sum;
+  float a1 = w1 / sum;
+  float a2 = w2 / sum;
+  float marble = smoothstep(0.12, 0.0, abs(a1 - a2));
+  return col * (1.0 - 0.08 * marble);
 }
 
 void main() {
