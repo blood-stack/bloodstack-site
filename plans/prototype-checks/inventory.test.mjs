@@ -30,7 +30,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) test('deep links, index 
   const sections = [...html.matchAll(/<section class="project" id="([^"]+)"[^>]*>([\s\S]*?)<\/section>/g)]
   assert.deepEqual(sections.map(m => m[1]), projects)
   for (const [, id, section] of sections) {
-    const source = id === 'blink' ? '/blink/' : id === 'bflame' ? '/bflame/' : 'https://github.com/blood-stack/' + id
+    const source = id === 'blink' ? '/blink/' : 'https://github.com/blood-stack/' + id
     assert.ok(section.includes('href="' + source + '"'), id)
     assert.ok(section.includes('href="#' + id + '"'), id)
   }
