@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2 — 2027-01-02
+
+- Give bflame a real link preview: description, Open Graph and Twitter tags, a canonical URL, and a 512 px PNG favicon with a touch icon.
+- Add `scripts/bflame-preview.mjs`, which captures the real fire canvas and writes the 1280x640 card, the icons, and a `--verify` live byte check.
+- Draw the bflame mark as one flat tessellated flame and put it in the page header.
+
 ## 1.1.1 — 2027-01-02
 
 - Serve `/bslosh/`, `/blunge/` and `/burn/` from their demo directories: the short-link alternation had claimed those names, so every embed of those demos was redirected to the landing page.

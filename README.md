@@ -138,7 +138,9 @@ demo URLs; it needs Chrome, the GPU angle flags it sets, and ffmpeg.
 
 Beat lives in `plans/prototype/beat/`, Bullet in `plans/prototype/bullet/`, bslosh in
 `plans/prototype/bslosh/`, blunge in `plans/prototype/blunge/`, and bflame in `plans/prototype/bflame/`.
-bflame is one self-contained page generated from the Blood Fire renderer; Bullet and bslosh ship from
+bflame is one self-contained page generated from the Blood Fire renderer; `node scripts/bflame-preview.mjs`
+captures its live fire canvas and writes the 1280x640 card plus the PNG icons, and `--verify` compares the
+deployed bytes. Bullet and bslosh ship from
 their sibling checkouts. Blunge's 97,631-byte `dist/index.html` is copied by
 `node scripts/blunge-page.mjs`, which adds only the link-preview tags and the 1280x640 card; run it
 with `--check` to prove the copy still matches the game page. From

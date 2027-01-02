@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="bflame">
+  <defs>
+    <g id="slabs">
+      <polygon points="244,168 306,168 330,200 218,200"/>
+      <polygon points="210,206 340,206 348,238 202,238"/>
+      <polygon points="190,244 360,244 372,276 178,276"/>
+      <polygon points="170,282 382,282 390,314 162,314"/>
+      <polygon points="166,320 386,320 380,352 172,352"/>
+      <polygon points="190,358 362,358 344,392 208,392"/>
+    </g>
+    <clipPath id="left">
+      <polygon points="392,120 200,430 120,430 120,120"/>
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" rx="64" fill="#151317"/>
+  <use href="#slabs" fill="#f7941e"/>
+  <use href="#slabs" fill="#cf1f2f" clip-path="url(#left)"/>
+  <g fill="#f7941e">
+    <polygon points="276,118 316,152 288,174 254,142"/>
+    <polygon points="356,166 386,196 362,224 334,192"/>
+  </g>
+</svg>

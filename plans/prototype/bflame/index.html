@@ -3,7 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Blood Fire embed</title>
+<title>bflame — Blood Fire flame studio</title>
+<meta name="description" content="Stir a live fire in your browser: drag across the flames, tune wind and gusts, and watch Blood in WebAssembly drive the WebGL2 renderer.">
+<meta property="og:title" content="bflame — Blood Fire flame studio">
+<meta property="og:description" content="A live flame studio in WebAssembly and WebGL2. Drag the flames, then change the wind.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="bloodstack">
+<meta property="og:url" content="https://bloodstack.dev/bflame/">
+<meta property="og:image" content="https://bloodstack.dev/bflame/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="A live flame render beside the bflame studio controls">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://bloodstack.dev/bflame/social-preview.png">
+<link rel="canonical" href="https://bloodstack.dev/bflame/">
+<link rel="icon" href="favicon.png" type="image/png" sizes="512x512">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <!-- Compact page generated from the Blood Fire demo. Renderer and shaders are
      copied verbatim; Blood-Fire.html sha256 49c3484d21640b86bd94668f0afb059bddb68741cfa352734097a71f1b0d87d1 -->
 <style>
@@ -14,8 +29,10 @@
 body { margin: 0; background: var(--ground); color: var(--body); font: 400 15px/1.5 Hack, monospace }
 main { padding: 14px clamp(12px, 3vw, 22px) 12px }
 .top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px }
-.title { font: 700 15px/1.2 Hack, monospace; letter-spacing: .02em; color: var(--ink); text-transform: uppercase }
-.title b { color: var(--red-text) }
+.title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; font: 700 16px/1.2 Hack, monospace; letter-spacing: -.02em; color: var(--ink) }
+.title img { display: block; width: 26px; height: 26px }
+.title b { color: var(--ink) }
+.title span { font: 400 11px/1.2 Hack, monospace; letter-spacing: .08em; color: var(--body); text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .status { display: inline-flex; align-items: center; gap: 7px; font: 700 11px/1.2 Hack, monospace; letter-spacing: .08em; text-transform: uppercase; color: var(--red-text) }
 .status:before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--red); box-shadow: 0 0 10px var(--red) }
 canvas { display: block; width: 100%; height: auto; aspect-ratio: 4 / 3; background: #0b090d; border: 1px solid var(--rule); touch-action: none; cursor: grab }
@@ -32,7 +49,7 @@ input[type=range] { width: 100%; margin: 0; height: 24px; accent-color: var(--re
 </head>
 <body>
 <main>
-<header class="top"><span class="title"><b>Blood</b> Fire · OVO</span><span class="status" id="status">Starting</span></header>
+<header class="top"><span class="title"><img src="favicon.png" alt=""><b>bflame</b><span>Blood Fire · OVO</span></span><span class="status" id="status">Starting</span></header>
 <canvas id="fire" width="640" height="480" aria-label="Interactive fire. Drag across the flames to stir them."></canvas>
 <p class="hint">Drag across the flames to stir them.</p>
 <div class="sliders">
