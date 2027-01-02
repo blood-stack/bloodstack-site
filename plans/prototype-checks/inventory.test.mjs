@@ -11,7 +11,7 @@ export const projects = [
   'bite', 'burn', 'bring',
   'brash', 'blitzcord', 'bls', 'behold',
   'bsrc', 'bouncer', 'bssh', 'booker', 'bmoi', 'beat', 'bnoti', 'bdragon', 'bslosh',
-  'bpdf', 'bskills', 'bspotify', 'blunge'
+  'bpdf', 'bskills', 'bspotify', 'blunge', 'bflame'
 ]
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) test('deep links, index and source attribution survive without JavaScript', () => {
@@ -30,7 +30,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) test('deep links, index 
   const sections = [...html.matchAll(/<section class="project" id="([^"]+)"[^>]*>([\s\S]*?)<\/section>/g)]
   assert.deepEqual(sections.map(m => m[1]), projects)
   for (const [, id, section] of sections) {
-    const source = id === 'blink' ? '/blink/' : 'https://github.com/blood-stack/' + id
+    const source = id === 'blink' ? '/blink/' : id === 'bflame' ? '/bflame/' : 'https://github.com/blood-stack/' + id
     assert.ok(section.includes('href="' + source + '"'), id)
     assert.ok(section.includes('href="#' + id + '"'), id)
   }

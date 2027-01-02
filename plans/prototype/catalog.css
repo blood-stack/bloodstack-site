@@ -81,6 +81,7 @@ header nav a { color: var(--ink) }
 #brightwick .play span { position: static; display: block; transform: none }
 [data-game] .play:is(:hover, :focus-visible) span { background: var(--red-text); color: var(--ground) }
 [data-game] iframe { height: clamp(390px, 65svh, 560px) }
+#bflame iframe { width: 100%; height: clamp(390px, 65svh, 560px); border: 0; background: #0a0a0a }
 
 [data-game] .touch { display: none }
 @media (any-pointer: coarse), (hover: none) {

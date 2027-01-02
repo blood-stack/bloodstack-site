@@ -1,6 +1,6 @@
 # Bloodstack
 
-**The showcase for 36 projects built with and around [Blood](https://github.com/anomalyco/blood):
+**The showcase for 37 projects built with and around [Blood](https://github.com/anomalyco/blood):
 two games that run in the browser, native tools you can watch as demos, and a source link for
 every project.**
 
@@ -13,7 +13,7 @@ every project.**
 *The site's generated social card: the wordmark over the fluid background, written by
 `scripts/social-preview.mjs`, not a screenshot of a browser session.*
 
-Kevin Mok's independent showcase covers 36 projects with commits by Kevin Mok. Public repositories
+Kevin Mok's independent showcase covers 37 projects with commits by Kevin Mok. Public repositories
 live in the [Blood Stack GitHub organization](https://github.com/blood-stack); the
 [official language site](https://blood-lang.org/) belongs to the Blood project. It exists so a
 pre-alpha language can be judged by working software rather than by a claim: Brightwick and Bullet
@@ -74,6 +74,7 @@ WebAssembly.
 | [bskills](https://github.com/blood-stack/bskills) | Pick one of nine agent skills and read the project file that proves each rule. |
 | [bspotify](https://github.com/blood-stack/bspotify) | Run the sample stopwatch: seven seconds heard in seventeen, and a replayed play costs nothing. |
 | [blunge](https://github.com/blood-stack/blunge) | [Play the blade arena](https://bloodstack.dev/blunge/): click a sentry to launch, then parry a bolt. |
+| [bflame](https://bloodstack.dev/bflame/) | [Stir the live fire](https://bloodstack.dev/bflame/): tune wind and gusts, then drag across the flames. |
 
 ![Phone disconnected while the PC runs a build](screenshots/phone-bssh.png)
 
@@ -90,7 +91,7 @@ growing, so its header still reads 20 projects.*
 | Blink | `blink/index.html`, `lib/blink-viewer.mjs`, `lib/blink-guard.mjs` | The standalone viewer loads five cards from `/api/preview`, escaped tags from `/api/meta` and guarded images from `/api/image`; the viewer holds the tag and platform rules and the guard pins every public destination. |
 | Background | `plans/prototype/background.js` | Draws Blood's `fluid.wasm` through WebGL2; desktop drags feed it and scrolling pauses it. |
 | Games | `plans/prototype/bullet/`, Vercel redirect for Brightwick | Bullet ships from this repository; Vercel forwards `/brightwick` to the standalone game, so publishing there updates both URLs without redeploying. |
-| Short links | `vercel.json` | Each catalog name has one, so `/bvid` opens `/#bvid`; Blink, Brightwick, Bullet, bslosh and blunge open standalone and `/boutme` opens the portfolio at kevin-mok.com. |
+| Short links | `vercel.json` | Each catalog name has one, so `/bvid` opens `/#bvid`; Blink, Brightwick, Bullet, bslosh, blunge and bflame open standalone and `/boutme` opens the portfolio at kevin-mok.com. |
 | Hosting | `vercel.json` and `/api/*` | Publishes the static directory and proxies link previews in the same deployment, so no second service needs keeping alive. |
 
 ## Run and verify
@@ -136,7 +137,8 @@ demo URLs; it needs Chrome, the GPU angle flags it sets, and ffmpeg.
 ## Releasing and restoring deployments
 
 Beat lives in `plans/prototype/beat/`, Bullet in `plans/prototype/bullet/`, bslosh in
-`plans/prototype/bslosh/`, and blunge in `plans/prototype/blunge/`. Bullet and bslosh ship from
+`plans/prototype/bslosh/`, blunge in `plans/prototype/blunge/`, and bflame in `plans/prototype/bflame/`.
+bflame is one self-contained page generated from the Blood Fire renderer; Bullet and bslosh ship from
 their sibling checkouts. Blunge's 97,631-byte `dist/index.html` is copied by
 `node scripts/blunge-page.mjs`, which adds only the link-preview tags and the 1280x640 card; run it
 with `--check` to prove the copy still matches the game page. From
