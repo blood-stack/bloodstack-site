@@ -30,12 +30,16 @@ its artwork into it, and make the site copy a checked copy of the repository.
 
 ## Verification
 
-- [ ] `node scripts/social-preview.mjs` writes the card and screenshot.
-- [ ] `node scripts/bflame-page.mjs --check` passes in bloodstack.
-- [ ] `node plans/prototype-checks/inventory.test.mjs` and `links.test.mjs` exit 0.
-- [ ] `gh repo view blood-stack/bflame` shows PUBLIC, the homepage and topics.
-- [ ] Blink `--all --audit` on the repository and on `bloodstack.dev/bflame/`.
-- [ ] `node scripts/bflame-page.mjs --verify` matches the live card bytes.
+- [x] `node scripts/social-preview.mjs` wrote the 1280 × 640 card (217,238
+      bytes), `assets/screenshot.png` (1280 × 1120) and the cropped mark.
+- [x] `node scripts/bflame-page.mjs --check` passes in bloodstack.
+- [x] `node plans/prototype-checks/inventory.test.mjs` and `links.test.mjs` exit 0.
+- [x] `gh repo view blood-stack/bflame`: PUBLIC, homepage
+      `https://bloodstack.dev/bflame/`, six topics, first push `f30740d`.
+- [x] Blink `--all --audit`: the repo card resolves from GitHub (1200 × 600);
+      `bloodstack.dev/bflame/` resolves every field and serves the 1280 × 640
+      card.
+- [x] `node scripts/bflame-page.mjs --verify` matches the live card bytes.
 
 ## Risks
 
@@ -45,7 +49,10 @@ its artwork into it, and make the site copy a checked copy of the repository.
 
 ## Result
 
-Pending.
+Deployed from `78dabc4`; the repository is `blood-stack/bflame` at `7bfacbf`.
+The catalog source link points at GitHub, the site page is a checked copy of the
+repository page, and the live card is 217,238 bytes equal to
+`../bflame/assets/social-preview.png`.
 
 ## Rollback
 
