@@ -44,8 +44,8 @@ from the count.
       wind and gust outputs update, drag changed 89,605 pixels.
 - [x] `/` TOC shows 37 entries, `#bflame` iframe reaches `Live fire` at 94 -> 151
       frames in 1.2 s in GTX 1070 Chrome, and 390 px width has no overflow.
-- [ ] Blink audit before and after deploy.
-- [ ] Live card byte-match and `bloodstack.dev` serves the pushed SHA.
+- [x] Blink audit before and after deploy: every field resolves from its tag, card 226,837 bytes.
+- [x] Live card byte-match (sha256 `73f5749…3448c`) and `bloodstack.dev/bflame/` serves the pushed page byte for byte; 37-project score at commit `133763d`.
 
 ## Risks
 
@@ -54,6 +54,13 @@ from the count.
 - A second WebGL2 context runs beside the site fluid; it pauses offscreen and
   on hidden tabs.
 - Vercel build must finish before the live checks.
+
+## Result
+
+Deployed from `133763d`. Live `#bflame` iframe reached `Live fire` and advanced
+90 -> 124 frames in 1.2 s with two sliders; the standalone page advanced 94 -> 151
+frames locally. Drag stirring and the 93,894-pixel animation were measured on the
+standalone page before deploy; the live copy is byte-identical.
 
 ## Rollback
 
