@@ -3,13 +3,14 @@
  *
  * `mount(canvas, options)` fetches `./bslosh.wasm`, winds the arena with exactly one
  * `memory.grow`, drives the §6.3 sequence per frame (`bslosh_step` -> optional `bslosh_project` ->
- * `bslosh_render` -> one `bufferSubData` -> six render passes) for the plume, or the §6.6 pond
- * (`bslosh_pond_step` -> one mesh) for the dye and clear-water views, and exposes the structural
- * `drawCalls` counter the capture and the done-check read. The default view is the dyed pool.
+ * `bslosh_render` -> one `bufferSubData` -> six render passes) for the plume, the §6.6 pond
+ * (`bslosh_pond_step` -> one mesh) for the clear-water view, or the `web/src/ssfr.ts` dye field
+ * (an advected velocity/dye pair that draws once) for the default view, and exposes the structural
+ * `drawCalls` counter the capture and the done-check read.
  *
  * The renderer itself lives in `web/src/ssfr.ts`; the GLSL in `web/src/shaders.ts`.
  */
-import { DEFAULT_PALETTE, DYE_CELLS, DYE_Z_SPACING, DyePool, DyeRenderer, POND_CELLS, POND_SPACING, POND_STEP_DT, SsfrRenderer, WaterRenderer, dyeSpacing, paletteNames, pondToWorld, startLoop, waterCameraRay, } from './ssfr.js';
+import { DEFAULT_PALETTE, DYE_FIELD_DRAG_DYE_RADIUS, DYE_FIELD_PALETTE, DYE_FIELD_POINTER_DYE_GAIN, DYE_FIELD_POINTER_GAIN, DYE_FIELD_TAP_DYE_RADIUS, DyeFieldRenderer, POND_CELLS, POND_SPACING, POND_STEP_DT, SsfrRenderer, WaterRenderer, paletteNames, pondToWorld, startLoop, waterCameraRay, } from './ssfr.js';
 const ABI_VERSION = 1;
 const RENDER_STRIDE_FLOATS = 8;
 const RENDER_STRIDE_BYTES = RENDER_STRIDE_FLOATS * 4;
@@ -89,7 +90,7 @@ function queryInt(search, name, fallback) {
     return Number.isFinite(value) ? value : fallback;
 }
 /**
- * The dyed pool is the default view. `?mode=water` keeps the clear tiled pond, `?mode=plume`
+ * The advected dye field is the default view. `?mode=water` keeps the clear tiled pond, `?mode=plume`
  * (or any `?preset=…`, numeric or named) keeps the six-pass SSFR plume exactly as it shipped, and
  * an explicit `options.mode` / `options.preset` chooses the same ways.
  */
@@ -338,11 +339,17 @@ async function boot(canvas, options, stats) {
     const { sink, count: drawCount } = createSink(gl);
     stats.lastDrawCalls = drawCount;
     stats.mode = host.mode;
-    if (host.mode !== 'plume') {
-        startPond(canvas, gl, exports, sink, stats, host);
+    if (host.mode === 'plume') {
+        startPlume(canvas, gl, exports, sink, stats, host);
         return;
     }
-    startPlume(canvas, gl, exports, sink, stats, host);
+    if (host.mode === 'water') {
+        startWater(canvas, gl, exports, sink, stats, host);
+        return;
+    }
+    // The dye field is pure GL: it owns no wasm arena, so the pond is never wound and only one draw
+    // reaches the canvas.
+    startDyeField(canvas, gl, sink, stats);
 }
 /** DPR cap 1.75, then the dynamic resolution scale the loop may step down. */
 function createResize(canvas, scale) {
@@ -359,78 +366,37 @@ function createResize(canvas, scale) {
         }
     };
 }
-/** Per-canvas water teardown, so a context restore replaces listeners instead of stacking them. */
-const waterTeardown = new WeakMap();
+/** Per-canvas teardown, so a context restore replaces listeners instead of stacking them. */
+const modeTeardown = new WeakMap();
 /**
- * The pond host. `dye` (the default) draws the eight immiscible liquids over a canvas-filling
- * 96×96 pond; `water` keeps the 48×48 clear tiled pond behind `?mode=water`. Both step the wasm
- * arena once per frame and draw one mesh; the pointer path, splash strengths and level hooks are
- * shared, so the calibrated tap/drag numbers stay the same in both modes.
+ * The clear-water host: the 48×48 tiled pond behind `?mode=water`. It steps the wasm pond arena
+ * once per frame, draws one mesh and owns the calibrated tap/drag splash path (tap `0.0018 / 0.1`,
+ * drag `0.0045 / 0.06`, the headroom cap at `0.11`). The default dye field is its own host
+ * (`startDyeField`) and the plume is `startPlume`; neither shares this arena.
  */
-function startPond(canvas, gl, exports, sink, stats, host) {
-    waterTeardown.get(canvas)?.();
-    const dye = host.mode === 'dye';
-    const pond = windPond(exports, dye ? DYE_CELLS : POND_CELLS, dye ? DYE_Z_SPACING : POND_SPACING);
-    let water = null;
-    let dyeRenderer = null;
-    let pool = null;
-    if (dye) {
-        dyeRenderer = new DyeRenderer(gl, sink, DYE_CELLS);
-    }
-    else {
-        water = new WaterRenderer(gl, sink, POND_CELLS);
-    }
-    const resize = createResize(canvas, () => (dyeRenderer ?? water).resolutionScale());
+function startWater(canvas, gl, exports, sink, stats, host) {
+    modeTeardown.get(canvas)?.();
+    const pond = windPond(exports, POND_CELLS, POND_SPACING);
+    const water = new WaterRenderer(gl, sink, POND_CELLS);
+    const resize = createResize(canvas, () => water.resolutionScale());
     window.addEventListener('resize', resize);
     resize();
-    /** Drawing-buffer aspect, i.e. the pond's world half width in dye mode. */
-    const aspectX = () => {
-        const width = Math.max(1, canvas.width || 1);
-        const height = Math.max(1, canvas.height || 1);
-        return width / height;
-    };
-    /** Dye pond half width in world units; the liquid sim and the mesh share it. */
-    const halfXAt = () => Math.max(0.05, aspectX());
-    if (dyeRenderer !== null) {
-        pool = new DyePool(aspectX());
-        const halfX = aspectX();
-        dyeRenderer.setExtent(halfX, 1);
-        pool.setBounds(halfX, 1);
-    }
-    const firstHeights = pond.heights[pond.index];
-    if (dyeRenderer !== null) {
-        dyeRenderer.uploadHeights(firstHeights);
-    }
-    else {
-        water.uploadHeights(firstHeights);
-    }
+    water.uploadHeights(pond.heights[pond.index]);
     let splashes = 0;
     let lastSplash = null;
     const splashAvailable = () => typeof exports.bslosh_pond_splash === 'function';
     stats.splashCount = () => splashes;
     stats.splashAvailable = splashAvailable;
     stats.lastSplash = () => lastSplash;
-    const runFrame = (dt = POND_STEP_DT) => {
+    const runFrame = () => {
         resize();
         const current = pond.index;
         const next = current === 0 ? 1 : 0;
         // §6.6: `pond_step` writes the next surface (and carries `prev` with it) into `next`.
-        const spacing = dye ? dyeSpacing(aspectX()) : pond.spacing;
-        exports.bslosh_pond_step(pond.ptrs[current], pond.len, pond.ptrs[next], pond.len, pond.cells, spacing, POND_STEP_DT);
+        exports.bslosh_pond_step(pond.ptrs[current], pond.len, pond.ptrs[next], pond.len, pond.cells, pond.spacing, POND_STEP_DT);
         pond.index = next;
-        const heights = pond.heights[pond.index];
-        if (dyeRenderer !== null && pool !== null) {
-            const halfX = halfXAt();
-            pool.setBounds(halfX, 1);
-            pool.step(dt);
-            dyeRenderer.setExtent(halfX, 1);
-            dyeRenderer.uploadHeights(heights);
-            dyeRenderer.draw(pool.blobs);
-        }
-        else {
-            water.uploadHeights(heights);
-            water.draw();
-        }
+        water.uploadHeights(pond.heights[pond.index]);
+        water.draw();
         stats.frames += 1;
     };
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -454,23 +420,6 @@ function startPond(canvas, gl, exports, sink, stats, host) {
             runFrame();
         }
     };
-    /** A pond `x` in `[-1, 1]` as the world coordinate the liquid sim uses (half width = aspect). */
-    const worldX = (pondX) => pondX * halfXAt();
-    /** Tap: a `1.6` radial push where the finger landed, so the nearest liquids part. */
-    const stirTap = (point) => {
-        if (pool === null || point === null) {
-            return;
-        }
-        pool.stir(worldX(point.x), point.z, 0, 0, 1.6, POND_STEP_DT);
-    };
-    /** Drag: `60×` the world delta per event along the finger, with a `0.35` radial falloff. */
-    const stirDrag = (from, to) => {
-        if (pool === null) {
-            return;
-        }
-        const halfX = halfXAt();
-        pool.stir(to.x * halfX, to.z, (to.x - from.x) * halfX * 60, (to.z - from.z) * 60, 0.35, POND_STEP_DT);
-    };
     /**
      * The drag's per-splash strength at the live peak: full well below `DRAG_PEAK_CAP`, fading
      * linearly to zero as it arrives. The fade keeps the stroke continuous while the wave already
@@ -486,10 +435,10 @@ function startPond(canvas, gl, exports, sink, stats, host) {
     /**
      * A drag splashes along the segment from the pointer's last plane point to the current one,
      * spaced by `DRAG_SPACING_WORLD` world units and capped at `DRAG_MAX_SPLASHES`, so a fast flick
-     * still trails one continuous wake instead of a dotted line; the liquids are stirred along it.
-     * Above `DRAG_PEAK_CAP` the stroke opens no splash (a long stroke would pile up a wall), and
-     * below it the splash strength fades with the headroom; the next event resumes the stroke from
-     * the last plane point, because that point was already recorded.
+     * still trails one continuous wake instead of a dotted line. Above `DRAG_PEAK_CAP` the stroke
+     * opens no splash (a long stroke would pile up a wall), and below it the splash strength fades
+     * with the headroom; the next event resumes the stroke from the last plane point, because that
+     * point was already recorded.
      */
     const dragTo = (pointerId, point) => {
         if (point === null || !point.inside) {
@@ -503,18 +452,14 @@ function startPond(canvas, gl, exports, sink, stats, host) {
             if (strength > 0) {
                 splashAt(point, DRAG_RADIUS, strength);
             }
-            stirDrag(point, point);
             return;
         }
-        const span = dye
-            ? Math.hypot((point.x - from.x) * halfXAt(), point.z - from.z)
-            : Math.hypot(pondToWorld(point.x - from.x), pondToWorld(point.z - from.z));
+        const span = Math.hypot(pondToWorld(point.x - from.x), pondToWorld(point.z - from.z));
         if (!(span > 0)) {
             const strength = dragStrengthNow();
             if (strength > 0) {
                 splashAt(point, DRAG_RADIUS, strength);
             }
-            stirDrag(from, point);
             return;
         }
         const count = Math.min(DRAG_MAX_SPLASHES, Math.max(1, Math.ceil(span / DRAG_SPACING_WORLD)));
@@ -526,7 +471,6 @@ function startPond(canvas, gl, exports, sink, stats, host) {
             const t = i / count;
             splashAt({ x: from.x + (point.x - from.x) * t, z: from.z + (point.z - from.z) * t, inside: point.inside }, DRAG_RADIUS, strength);
         }
-        stirDrag(from, point);
     };
     const pondAt = (clientX, clientY) => {
         const rect = canvas.getBoundingClientRect();
@@ -535,10 +479,6 @@ function startPond(canvas, gl, exports, sink, stats, host) {
         }
         const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
         const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
-        if (dye) {
-            // Top-down with no camera: the canvas rectangle is the pond, so screen `x,y` is pond `x,z`.
-            return { x: ndcX, z: ndcY, inside: Math.abs(ndcX) <= 1 && Math.abs(ndcY) <= 1 };
-        }
         const aspect = (canvas.clientWidth || rect.width) / (canvas.clientHeight || rect.height);
         return waterCameraRay(ndcX, ndcY, aspect);
     };
@@ -546,7 +486,6 @@ function startPond(canvas, gl, exports, sink, stats, host) {
     stats.peak = () => peakOf(pond);
     stats.level = () => levelOf(pond);
     stats.height = (x, z) => heightAt(pond, x, z);
-    stats.blobs = () => (pool === null ? null : pool.snapshot());
     // One splash stream per active pointer id: touch and mouse both drive the same path, so two
     // fingers splash two wakes. `lastPoints` holds the plane point each pointer reported last.
     const pointers = new Set();
@@ -560,7 +499,6 @@ function startPond(canvas, gl, exports, sink, stats, host) {
         const point = pondAt(event.clientX, event.clientY);
         lastPoints.set(event.pointerId, point);
         splashAt(point, TAP_RADIUS, TAP_STRENGTH);
-        stirTap(point);
     };
     const onMove = (event) => {
         if (!pointers.has(event.pointerId)) {
@@ -587,7 +525,7 @@ function startPond(canvas, gl, exports, sink, stats, host) {
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     canvas.addEventListener('contextmenu', onContextMenu);
-    waterTeardown.set(canvas, () => {
+    modeTeardown.set(canvas, () => {
         canvas.removeEventListener('pointerdown', onDown);
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
@@ -598,22 +536,158 @@ function startPond(canvas, gl, exports, sink, stats, host) {
         // restored context logs `INVALID_OPERATION: object does not belong to this context`, so the
         // dead renderer is left to the GC like the plume's.
     });
-    stats.look = () => ({ ok: false, reason: 'the pond modes expose no plume look knobs' });
+    stats.look = () => ({ ok: false, reason: 'the water mode exposes no plume look knobs' });
     // First frame before `ready` resolves, so a capture never races the loop.
     runFrame();
     if (!reducedMotion) {
         stats.handle = startLoop(canvas, {
             frame: runFrame,
             setResolutionScale: (scale) => {
-                (dyeRenderer ?? water).setResolutionScale(scale);
+                water.setResolutionScale(scale);
                 resize();
             },
             rebuild: () => {
-                // `webglcontextrestored` invalidates every GL object on the old context; `startPond`
-                // disposes the dead renderer and replaces this canvas's listeners.
+                // `webglcontextrestored` invalidates every GL object on the old context; `startWater`
+                // stops this canvas's listeners and replaces them with a fresh renderer and arena.
                 stats.handle?.stop();
                 stats.handle = null;
-                startPond(canvas, gl, exports, sink, stats, host);
+                startWater(canvas, gl, exports, sink, stats, host);
+            },
+        }, { mobile });
+    }
+}
+/**
+ * The default host: the advected dye field (card `dye-field`). The renderer owns every texture and
+ * pass; this function owns the canvas size, the pointer splats and the boot seed. One tap adds a
+ * dye splat at `radius 0.02` and advances the palette; each move adds velocity `(dx * 26, dy * 26)`
+ * (UV per second) and a `0.007` dye splat, so a stroke stretches and folds the colour already in
+ * the field. One stream per pointer id, y up, aspect corrected by `width / height` in x.
+ */
+function startDyeField(canvas, gl, sink, stats) {
+    modeTeardown.get(canvas)?.();
+    // The field throws when the context has no half-float colour buffer; the message names the
+    // views that still work, and `ready` rejects so the page shows it.
+    const field = new DyeFieldRenderer(gl, canvas, sink);
+    const resize = createResize(canvas, () => 1);
+    window.addEventListener('resize', resize);
+    resize();
+    // The seed grid goes in after the first resize: the splats are aspect corrected, so the canvas
+    // has to have its drawing-buffer size before they are placed.
+    field.seed();
+    const runFrame = () => {
+        resize();
+        field.draw();
+        stats.frames += 1;
+    };
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const mobile = window.matchMedia('(pointer: coarse)').matches;
+    /** Screen point to UV with y up, the space every splat takes; `null` on a zero-size canvas. */
+    const uvAt = (clientX, clientY) => {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+            return null;
+        }
+        return [(clientX - rect.left) / rect.width, 1 - (clientY - rect.top) / rect.height];
+    };
+    // The public hook keeps the pond's `[-1, 1]` shape: `x = 2u - 1`, `z = 2v - 1`.
+    stats.pointToPond = (clientX, clientY) => {
+        const uv = uvAt(clientX, clientY);
+        if (uv === null) {
+            return null;
+        }
+        return { x: uv[0] * 2 - 1, z: uv[1] * 2 - 1, inside: uv[0] >= 0 && uv[0] <= 1 && uv[1] >= 0 && uv[1] <= 1 };
+    };
+    let paletteIndex = 0;
+    const pointers = new Map();
+    const onDown = (event) => {
+        if (pointers.has(event.pointerId)) {
+            return;
+        }
+        event.preventDefault();
+        const uv = uvAt(event.clientX, event.clientY);
+        if (uv === null) {
+            return;
+        }
+        const u = uv[0];
+        const v = uv[1];
+        const entry = DYE_FIELD_PALETTE[paletteIndex % DYE_FIELD_PALETTE.length];
+        paletteIndex += 1;
+        // The dye gain keeps a stroke's fifteen overlapping splats inside the display range.
+        const gain = DYE_FIELD_POINTER_DYE_GAIN;
+        const colour = [entry[0] * gain, entry[1] * gain, entry[2] * gain];
+        pointers.set(event.pointerId, { u, v, colour });
+        try {
+            canvas.setPointerCapture(event.pointerId);
+        }
+        catch {
+            // A capture can fail for an already-cancelled pointer; the window listeners still track it.
+        }
+        field.splatDye(u, v, colour, DYE_FIELD_TAP_DYE_RADIUS);
+        if (reducedMotion) {
+            runFrame();
+        }
+    };
+    const onMove = (event) => {
+        const pointer = pointers.get(event.pointerId);
+        if (pointer === undefined) {
+            return;
+        }
+        // A mouse that released outside the window still reports moves; without a button it is up.
+        if (event.pointerType === 'mouse' && event.buttons === 0) {
+            pointers.delete(event.pointerId);
+            return;
+        }
+        event.preventDefault();
+        const uv = uvAt(event.clientX, event.clientY);
+        if (uv === null) {
+            return;
+        }
+        const u = uv[0];
+        const v = uv[1];
+        const dx = u - pointer.u;
+        const dy = v - pointer.v;
+        field.splatVelocity(u, v, dx * DYE_FIELD_POINTER_GAIN, dy * DYE_FIELD_POINTER_GAIN);
+        field.splatDye(u, v, pointer.colour, DYE_FIELD_DRAG_DYE_RADIUS);
+        pointer.u = u;
+        pointer.v = v;
+        if (reducedMotion) {
+            runFrame();
+        }
+    };
+    const onUp = (event) => {
+        pointers.delete(event.pointerId);
+    };
+    const onContextMenu = (event) => {
+        event.preventDefault();
+    };
+    canvas.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    canvas.addEventListener('contextmenu', onContextMenu);
+    modeTeardown.set(canvas, () => {
+        canvas.removeEventListener('pointerdown', onDown);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        canvas.removeEventListener('contextmenu', onContextMenu);
+        window.removeEventListener('resize', resize);
+    });
+    stats.look = () => ({ ok: false, reason: 'the dye field exposes no plume look knobs' });
+    // First frame before `ready` resolves, so a capture never races the loop.
+    runFrame();
+    if (!reducedMotion) {
+        stats.handle = startLoop(canvas, {
+            frame: runFrame,
+            // The field grids are fixed at 256² / 512², so the resolution step has nothing to resize.
+            setResolutionScale: () => { },
+            rebuild: () => {
+                // A lost context invalidates every texture and program, so a restore builds a fresh
+                // renderer, reseeds and draws again on the live context.
+                modeTeardown.get(canvas)?.();
+                stats.handle?.stop();
+                stats.handle = null;
+                startDyeField(canvas, gl, sink, stats);
             },
         }, { mobile });
     }
@@ -723,7 +797,6 @@ export function mount(canvas, options = {}) {
         peak: () => null,
         level: () => null,
         height: () => null,
-        blobs: () => null,
         pointToPond: () => null,
     };
     const ready = boot(canvas, options, stats);
@@ -744,9 +817,6 @@ export function mount(canvas, options = {}) {
         pondHeight(x, z) {
             return stats.height(x, z);
         },
-        dyeBlobs() {
-            return stats.blobs();
-        },
         pointToPond(clientX, clientY) {
             return stats.pointToPond(clientX, clientY);
         },
@@ -756,7 +826,7 @@ export function mount(canvas, options = {}) {
         setParams(name, value) {
             const arena = stats.arena;
             if (arena === null) {
-                return { ok: false, reason: 'water mode draws the pond and holds no drop params' };
+                return { ok: false, reason: 'the dye field and the water pond hold no drop params' };
             }
             const clamped = clampParam(name, value, stats.live);
             if (!clamped.ok) {

@@ -69,7 +69,7 @@ WebAssembly.
 | [Beat](https://github.com/blood-stack/beat) | [Read a GitHub contribution activity calendar](https://bloodstack.dev/beat/), then make a dated contribution poster and download a 1080p60 loop or PNG. |
 | [bnoti](https://github.com/blood-stack/bnoti) | Send a note, close one or close all, and pause the simulated dunst popup queue. |
 | [bdragon](https://github.com/blood-stack/bdragon) | Browse three pictures in a popup, then drag them all onto a drop box. |
-| [bslosh](https://github.com/blood-stack/bslosh) | [Tap a pool of eight immiscible dyed liquids](https://bloodstack.dev/bslosh/); colours slide alongside each other and rings spread. |
+| [bslosh](https://github.com/blood-stack/bslosh) | [Drag a finger through eight dyed liquids](https://bloodstack.dev/bslosh/); the velocity field folds and mixes the colours. |
 | [bpdf](https://github.com/blood-stack/bpdf) | Walk a PDF page from stream filters to the glyph cache, then read which cards are still missing. |
 | [bskills](https://github.com/blood-stack/bskills) | Pick one of nine agent skills and read the project file that proves each rule. |
 | [bspotify](https://github.com/blood-stack/bspotify) | Run the sample stopwatch: seven seconds heard in seventeen, and a replayed play costs nothing. |

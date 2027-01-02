@@ -10,7 +10,7 @@
  * result arrives through the constructor (`floatTargets`), and shader compilation is the only place
  * a failure can surface, once, at mount.
  */
-import { BLOOM_FRAGMENT, COMPOSITE_FRAGMENT, DEPTH_FRAGMENT, DYE_FRAGMENT, DYE_VERTEX, FILTER_FRAGMENT, FULLSCREEN_VERTEX, SPLAT_VERTEX, THICKNESS_FRAGMENT, WATER_FRAGMENT, WATER_VERTEX, } from './shaders.js';
+import { BLOOM_FRAGMENT, COMPOSITE_FRAGMENT, DEPTH_FRAGMENT, DYE_FIELD_ADVECT_FRAGMENT, DYE_FIELD_CURL_FRAGMENT, DYE_FIELD_DIVERGENCE_FRAGMENT, DYE_FIELD_GRADIENT_FRAGMENT, DYE_FIELD_PRESSURE_FRAGMENT, DYE_FIELD_RENDER_FRAGMENT, DYE_FIELD_SPLAT_DYE_FRAGMENT, DYE_FIELD_SPLAT_FRAGMENT, DYE_FIELD_VORTICITY_FRAGMENT, FILTER_FRAGMENT, FULLSCREEN_VERTEX, SPLAT_VERTEX, THICKNESS_FRAGMENT, WATER_FRAGMENT, WATER_VERTEX, } from './shaders.js';
 const PALETTE_HEX = {
     iridescent_c4d: {
         ground: '#05060c',
@@ -988,402 +988,393 @@ export class WaterRenderer {
     }
 }
 /* -------------------------------------------------------------------------------------------------
- * Dye mode (card `dye-renderer`, docs/render-spec.md "Dye mode")
+ * Dye field (card `dye-field`, docs/render-spec.md "Dye field")
  *
- * The whole canvas is one top-down pond of eight immiscible dyed liquids. The wasm pond is the same
- * `bslosh_pond_reset` / `bslosh_pond_step` arena as water mode at 96×96 cells; the mesh spans the
- * canvas rectangle (`x ∈ [-aspect, aspect]`, `z ∈ [-1, 1]`) and `gl_Position` maps world `x/z`
- * straight to clip space, so there is no camera and no horizon. One `drawElements` paints it all.
+ * The advected dye fluid, ported from the throwaway spike: a velocity field carries the dye, so
+ * colours stretch, fold and mix instead of sitting in eight soft blobs. Two ping-pong grids hold
+ * the state in half float (velocity `256 × 256 RGBA16F`, dye `512 × 512 RGBA16F`) with `R16F`
+ * curl, divergence and pressure targets. Every pass draws a full-screen triangle into a
+ * framebuffer; only the composite draws to the canvas, so `drawCalls()` reads `1`.
  *
- * The core takes one pitch for both axes, so the page passes `dyeSpacing(aspect)` — the finer of
- * the two world pitches — which keeps `c * dt / spacing` under the §6.6 `0.45` bound in portrait
- * and landscape alike.
+ * The field needs `EXT_color_buffer_float`. A context without it throws at construction, with a
+ * message that names the views that still work (`?mode=water`, `?preset=c4d_plume`).
  * ----------------------------------------------------------------------------------------------- */
-/** Dye pond cells per side: `96 × 96 = 9,216` cells, `3 * cells` f32 per arena block. */
-export const DYE_CELLS = 96;
-/** Cell pitch in `z`; the pond spans `z ∈ [-1, 1]` over `95` gaps. */
-export const DYE_Z_SPACING = 2 / (DYE_CELLS - 1);
-/** `c * dt / spacing` at the finest pitch: `0.1583` in landscape, `0.343` at a 390×844 phone. */
-export const DYE_CFL = POND_WAVE_C * POND_STEP_DT / DYE_Z_SPACING;
-/** Surface height gain; a `0.03` ripple reads as `0.0096` world units. */
-export const DYE_HEIGHT_SCALE = 0.32;
-/** The fixed view point above the pool, for Fresnel and the specular. */
-export const DYE_EYE = [0, 2.2, 0];
-/** Every liquid's radius, in world units. */
-export const DYE_BLOB_RADIUS = 0.46;
-/** Initial ring radius of the eight liquids around the pool centre, in world `z` units. */
-export const DYE_BLOB_RING = 0.62;
-/** Soft repulsion and stir falloff radius, in world units; a tap parts the whole pool. */
-export const DYE_STIR_RADIUS = 2.0;
-/** Velocity kept per frame (`v *= 0.94`). */
-const DYE_DECAY = 0.94;
+/** Velocity grid, per side. */
+export const DYE_FIELD_SIM = 256;
+/** Dye grid, per side: twice the velocity grid, so advection keeps thin filaments. */
+export const DYE_FIELD_DYE = 512;
+/** Fixed step: the field is pinned to `1/60` whatever the display refresh. */
+export const DYE_FIELD_DT = 1 / 60;
+/** Velocity kept per advection step. */
+export const DYE_FIELD_VELOCITY_DISSIPATION = 0.995;
+/** Dye kept per advection step; the colour outlives the splat by design. */
+export const DYE_FIELD_DYE_DISSIPATION = 0.993;
+/** Vorticity confinement gain: small vortices the dissipation eats are put back. */
+export const DYE_FIELD_CURL_STRENGTH = 32;
+/** Jacobi iterations the pressure solve runs each frame. */
+export const DYE_FIELD_PRESSURE_ITERATIONS = 20;
+/** Velocity ceiling, in UV per second (one frame's advection is at most `0.02` UV). */
+export const DYE_FIELD_VELOCITY_CLAMP = 1.2;
+/** Velocity splat Gaussian radius, in squared UV (`exp(-d² / radius)`). */
+export const DYE_FIELD_VELOCITY_SPLAT_RADIUS = 0.004;
+/** Dye splat radius on `pointerdown`. */
+export const DYE_FIELD_TAP_DYE_RADIUS = 0.02;
+/** Dye splat radius on each `pointermove` while down. */
+export const DYE_FIELD_DRAG_DYE_RADIUS = 0.007;
+/** Dye splat radius for the boot seed grid. */
+export const DYE_FIELD_SEED_RADIUS = 0.05;
 /**
- * The card's eight immiscible liquids, in display space: navy, teal, emerald, amber, crimson,
- * magenta, violet, cream. Written straight to the fragment output, so no tone map touches them.
+ * Boot seed gain. The seed's `7 × 5` grid is much denser than the spike's eight splats, so at full
+ * strength 35 overlapping Gaussians sum past 1 and the composite clamps to white: measured `54.2%`
+ * pure-white pixels and mean `0.859` at 1.2 s. The grid, its radius and the palette cycling are the
+ * contract's; the per-splat strength is the one boot knob, and `0.34` keeps the sums inside the
+ * display range (docs/render-spec.md "Seed grid").
  */
-export const DYE_COLORS = [
-    [0.10, 0.22, 0.55],
+export const DYE_FIELD_SEED_GAIN = 0.34;
+/** Pointer delta to velocity gain: `dx * 26` UV per second. */
+export const DYE_FIELD_POINTER_GAIN = 26;
+/**
+ * Pointer dye gain. A stroke lays about fifteen `0.007` splats (sigma ≈ `0.06` UV) on top of each
+ * other, so the strength of one splat decides whether the streak keeps its hue or clamps to white.
+ * Measured on the card's eight-stroke stress: `1.0` gives `26.6%` pure-white pixels, `0.3` fades to
+ * mean `0.268` with `22%` fine-scale edge density, `0.5` gives mean `0.403`, `3.8%` white and `48%`
+ * edges, the most colour variety of the three. The reference the user named dims its pointer colour
+ * for the same reason (Pavel's `splatPointer` scales it by ~`0.15` of a `10×`-boosted base).
+ */
+export const DYE_FIELD_POINTER_DYE_GAIN = 0.5;
+/** Boot seed grid: `7` columns × `5` rows, `x = 0.1 + gx * 0.13`, `y = 0.12 + gy * 0.19`. */
+export const DYE_FIELD_SEED_COLUMNS = 7;
+export const DYE_FIELD_SEED_ROWS = 5;
+const DYE_FIELD_SEED_X0 = 0.1;
+const DYE_FIELD_SEED_DX = 0.13;
+const DYE_FIELD_SEED_Y0 = 0.12;
+const DYE_FIELD_SEED_DY = 0.19;
+/**
+ * The pointer palette, in display space and in cycling order: navy, teal, emerald, amber, crimson,
+ * magenta, violet, cream. Each tap advances the index, so a stroke keeps one colour.
+ */
+export const DYE_FIELD_PALETTE = [
+    [0.1, 0.22, 0.55],
     [0.04, 0.56, 0.55],
-    [0.06, 0.72, 0.50],
+    [0.06, 0.72, 0.5],
     [0.97, 0.62, 0.04],
-    [0.90, 0.10, 0.29],
+    [0.9, 0.1, 0.29],
     [0.85, 0.28, 0.94],
     [0.47, 0.22, 0.94],
     [0.99, 0.89, 0.62],
 ];
-/** World pitch along `x`: `(2 * aspect) / (cells - 1)`, the card's aspect-fitted spacing. */
-export function dyeXSpacing(aspect) {
-    const safe = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
-    return (2 * safe) / (DYE_CELLS - 1);
-}
 /**
- * The one pitch handed to `bslosh_pond_step`: the finer of the two world pitches, so the CFL
- * number the core checks covers both axes.
+ * The whole dye field: textures, passes, splats and the composite. One instance per mount; a
+ * context restore builds a fresh one because every GL object died with the old context.
  */
-export function dyeSpacing(aspect) {
-    return Math.min(DYE_Z_SPACING, dyeXSpacing(aspect));
-}
-/**
- * The eight liquids. They start on a ring around the centre, overlap freely (`min = (r_a + r_b) *
- * 0.35`, a weak core so the edges never collapse onto each other while the bodies interpenetrate
- * and the fragment mixes them), bounce off the pond edges and are stirred by the same pointer
- * events that splash the surface: a tap pushes radially, a drag pushes along the drag direction.
- */
-export class DyePool {
-    liquids;
-    halfX;
-    halfZ = 1;
-    constructor(aspect = 1.6) {
-        this.halfX = Math.max(0.05, Number.isFinite(aspect) && aspect > 0 ? aspect : 1);
-        const count = DYE_COLORS.length;
-        this.liquids = DYE_COLORS.map((color, index) => {
-            const angle = (index / count) * Math.PI * 2;
-            return {
-                x: Math.cos(angle) * DYE_BLOB_RING * this.halfX,
-                z: Math.sin(angle) * DYE_BLOB_RING,
-                vx: 0,
-                vz: 0,
-                r: DYE_BLOB_RADIUS,
-                color,
-            };
-        });
-    }
-    /** The live liquids; the renderer reads them, nothing else should write them. */
-    get blobs() {
-        return this.liquids;
-    }
-    /** Current pond extents: `x ∈ [-halfX, halfX]`, `z ∈ [-halfZ, halfZ]`, in world units. */
-    setBounds(halfX, halfZ) {
-        if (Number.isFinite(halfX) && halfX > 0) {
-            this.halfX = halfX;
-        }
-        if (Number.isFinite(halfZ) && halfZ > 0) {
-            this.halfZ = halfZ;
-        }
-    }
-    /**
-     * One push at a world point. A tap passes `dirX = dirZ = 0` and `push = 1.6` (radial); a drag
-     * passes its world segment scaled by `60` and `push = 0.35`, so the liquids follow the finger.
-     */
-    stir(x, z, dirX, dirZ, push, dt) {
-        const step = timeStep(dt);
-        for (const blob of this.liquids) {
-            const dx = blob.x - x;
-            const dz = blob.z - z;
-            const distance = Math.hypot(dx, dz);
-            const fall = Math.max(0, 1 - distance / DYE_STIR_RADIUS);
-            if (!(fall > 0)) {
-                continue;
-            }
-            const ux = distance > 1e-6 ? dx / distance : 0;
-            const uz = distance > 1e-6 ? dz / distance : 0;
-            blob.vx += (dirX * 0.9 + ux * push) * fall * step * 30;
-            blob.vz += (dirZ * 0.9 + uz * push) * fall * step * 30;
-        }
-    }
-    /** `x += vx * dt`, `v *= 0.94`, a half-speed bounce at the pond edges, then pairwise separation. */
-    step(dt) {
-        const step = timeStep(dt);
-        const halfX = this.halfX;
-        const halfZ = this.halfZ;
-        for (const blob of this.liquids) {
-            blob.x += blob.vx * step;
-            blob.z += blob.vz * step;
-            blob.vx *= DYE_DECAY;
-            blob.vz *= DYE_DECAY;
-            // The centre bounces at the pond rectangle, so a rim liquid hangs half over the edge. The
-            // inset form (`half - r`) cannot hold eight liquids at `min = (ra + rb) * 0.9` (the centre
-            // rectangle is 2.28 × 1.08 and eight of them need 2.48 × 0.83), so the pool would be jammed:
-            // the liquids would stop overlapping but could never respond to a tap. The full rectangle
-            // holds them with slack, and the measured settled state has zero overlap.
-            const limitX = Math.max(0, halfX);
-            const limitZ = Math.max(0, halfZ);
-            if (blob.x < -limitX) {
-                blob.x = -limitX;
-                blob.vx = Math.abs(blob.vx) * 0.5;
-            }
-            else if (blob.x > limitX) {
-                blob.x = limitX;
-                blob.vx = -Math.abs(blob.vx) * 0.5;
-            }
-            if (blob.z < -limitZ) {
-                blob.z = -limitZ;
-                blob.vz = Math.abs(blob.vz) * 0.5;
-            }
-            else if (blob.z > limitZ) {
-                blob.z = limitZ;
-                blob.vz = -Math.abs(blob.vz) * 0.5;
-            }
-        }
-        // Soft core repulsion: a pair closer than `(r_a + r_b) * 0.35` is pushed apart half each. The
-        // radius sum is `0.92`, so `0.322` leaves the two bodies deeply interpenetrating: wide mixed
-        // zones for the shader's top-3 blend, and no packing jam that would freeze a tap.
-        for (let i = 0; i < this.liquids.length; i += 1) {
-            for (let j = i + 1; j < this.liquids.length; j += 1) {
-                const a = this.liquids[i];
-                const b = this.liquids[j];
-                const dx = b.x - a.x;
-                const dz = b.z - a.z;
-                const distance = Math.hypot(dx, dz);
-                const min = (a.r + b.r) * 0.35;
-                if (distance < min && distance > 1e-6) {
-                    const push = (min - distance) * 0.5;
-                    const ux = dx / distance;
-                    const uz = dz / distance;
-                    a.x -= ux * push;
-                    a.z -= uz * push;
-                    b.x += ux * push;
-                    b.z += uz * push;
-                }
-            }
-        }
-    }
-    /** Copies the eight positions for `bslosh.dyeBlobs()`; a caller can read but never move them. */
-    snapshot() {
-        return this.liquids.map((blob) => ({ x: blob.x, z: blob.z, r: blob.r, color: blob.color }));
-    }
-}
-/** Clamp a frame delta into the range the sim was calibrated at (`1/240 .. 1/20`). */
-function timeStep(dt) {
-    if (!Number.isFinite(dt) || dt <= 0) {
-        return 1 / 60;
-    }
-    return Math.min(1 / 20, Math.max(1 / 240, dt));
-}
-/**
- * One heightfield mesh over the whole canvas, drawn once. `x,z` follow the canvas aspect (so the
- * mesh exactly fills the rectangle), `y` is the stepped pond height, and the normal is the height
- * gradient. Everything is rewritten into one persistent interleaved array and uploaded with one
- * `bufferSubData` per frame.
- */
-export class DyeRenderer {
+export class DyeFieldRenderer {
     gl;
+    canvas;
     sink;
-    cells;
-    program;
-    vertexBuffer;
-    indexBuffer;
+    velocity;
+    dye;
+    curl;
+    divergence;
+    pressure;
+    advectPass;
+    curlPass;
+    vorticityPass;
+    divergencePass;
+    pressurePass;
+    gradientPass;
+    splatPass;
+    splatDyePass;
+    renderPass;
     vao;
-    vertices;
-    indexCount;
-    blobData = new Float32Array(DYE_COLORS.length * 3);
-    colData = new Float32Array(DYE_COLORS.length * 3);
     locations = new Map();
-    halfX = 1;
-    halfZ = 1;
-    scale = 1;
     disposed = false;
-    constructor(gl, sink, cells = DYE_CELLS) {
+    constructor(gl, canvas, sink) {
         this.gl = gl;
+        this.canvas = canvas;
         this.sink = sink;
-        this.cells = Math.max(2, Math.round(cells));
-        const { program } = link(gl, DYE_VERTEX, DYE_FRAGMENT, 'dye');
-        this.program = program;
-        const side = this.cells;
-        this.vertices = new Float32Array(side * side * 6);
-        const quads = (side - 1) * (side - 1);
-        const indices = new Uint16Array(quads * 6);
-        let cursor = 0;
-        for (let iz = 0; iz < side - 1; iz += 1) {
-            for (let ix = 0; ix < side - 1; ix += 1) {
-                const a = iz * side + ix;
-                const b = a + 1;
-                const c = a + side;
-                const d = c + 1;
-                indices[cursor] = a;
-                indices[cursor + 1] = b;
-                indices[cursor + 2] = c;
-                indices[cursor + 3] = b;
-                indices[cursor + 4] = d;
-                indices[cursor + 5] = c;
-                cursor += 6;
-            }
+        if (gl.getExtension('EXT_color_buffer_float') === null) {
+            throw new Error('bslosh: the dye field needs EXT_color_buffer_float (half-float colour buffers), which this '
+                + 'browser does not provide; ?mode=water and ?preset=c4d_plume still work');
         }
-        this.indexCount = indices.length;
-        const vertexBuffer = gl.createBuffer();
-        const indexBuffer = gl.createBuffer();
+        this.advectPass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_ADVECT_FRAGMENT, 'dye-field advect');
+        this.curlPass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_CURL_FRAGMENT, 'dye-field curl');
+        this.vorticityPass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_VORTICITY_FRAGMENT, 'dye-field vorticity');
+        this.divergencePass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_DIVERGENCE_FRAGMENT, 'dye-field divergence');
+        this.pressurePass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_PRESSURE_FRAGMENT, 'dye-field pressure');
+        this.gradientPass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_GRADIENT_FRAGMENT, 'dye-field gradient');
+        this.splatPass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_SPLAT_FRAGMENT, 'dye-field splat');
+        this.splatDyePass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_SPLAT_DYE_FRAGMENT, 'dye-field dye splat');
+        this.renderPass = link(gl, FULLSCREEN_VERTEX, DYE_FIELD_RENDER_FRAGMENT, 'dye-field render');
         const vao = gl.createVertexArray();
-        if (!vertexBuffer || !indexBuffer || !vao) {
-            throw new Error('bslosh: could not create the dye mesh buffers');
+        if (!vao) {
+            throw new Error('bslosh: could not create the dye-field vertex array');
         }
-        gl.bindVertexArray(vao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, this.vertices, gl.DYNAMIC_DRAW);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-        gl.enableVertexAttribArray(1);
-        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
-        gl.bindVertexArray(null);
-        this.vertexBuffer = vertexBuffer;
-        this.indexBuffer = indexBuffer;
         this.vao = vao;
+        this.velocity = this.createPair(DYE_FIELD_SIM, DYE_FIELD_SIM, gl.RGBA16F, gl.LINEAR);
+        this.dye = this.createPair(DYE_FIELD_DYE, DYE_FIELD_DYE, gl.RGBA16F, gl.LINEAR);
+        this.curl = this.createTarget(DYE_FIELD_SIM, DYE_FIELD_SIM, gl.R16F, gl.NEAREST);
+        this.divergence = this.createTarget(DYE_FIELD_SIM, DYE_FIELD_SIM, gl.R16F, gl.NEAREST);
+        this.pressure = this.createPair(DYE_FIELD_SIM, DYE_FIELD_SIM, gl.R16F, gl.NEAREST);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
-    resolutionScale() {
-        return this.scale;
-    }
-    setResolutionScale(scale) {
-        this.scale = Math.min(1, Math.max(0.5, scale));
-    }
-    /** World half extents of the canvas rectangle; the pond fills it exactly. */
-    setExtent(halfX, halfZ) {
-        if (Number.isFinite(halfX) && halfX > 0) {
-            this.halfX = halfX;
-        }
-        if (Number.isFinite(halfZ) && halfZ > 0) {
-            this.halfZ = halfZ;
-        }
-    }
-    /**
-     * Rewrites `x,z` to fill the rectangle, `y = h * 0.32` and the height-gradient normal, then
-     * uploads the whole interleaved array once. The slope is clamped to 45°, like water mode.
-     */
-    uploadHeights(heights) {
-        if (this.disposed) {
-            return;
-        }
-        const side = this.cells;
-        if (heights.length < side * side) {
-            return;
-        }
-        const vertices = this.vertices;
-        const k = DYE_HEIGHT_SCALE;
-        const halfX = this.halfX;
-        const halfZ = this.halfZ;
-        const pitchX = (2 * halfX) / (side - 1);
-        const pitchZ = (2 * halfZ) / (side - 1);
-        for (let iz = 0; iz < side; iz += 1) {
-            for (let ix = 0; ix < side; ix += 1) {
-                const cell = iz * side + ix;
-                const slot = cell * 6;
-                const h = heights[cell];
-                const hLeft = ix > 0 ? heights[cell - 1] : h;
-                const hRight = ix + 1 < side ? heights[cell + 1] : h;
-                const hUp = iz > 0 ? heights[cell - side] : h;
-                const hDown = iz + 1 < side ? heights[cell + side] : h;
-                const stepX = ix > 0 && ix + 1 < side ? 2 * pitchX : pitchX;
-                const stepZ = iz > 0 && iz + 1 < side ? 2 * pitchZ : pitchZ;
-                let slopeX = (k * (hRight - hLeft)) / stepX;
-                let slopeZ = (k * (hDown - hUp)) / stepZ;
-                const slope = Math.hypot(slopeX, slopeZ);
-                if (slope > 1) {
-                    slopeX /= slope;
-                    slopeZ /= slope;
-                }
-                const normalLength = Math.hypot(slopeX, 1, slopeZ);
-                vertices[slot] = ix * pitchX - halfX;
-                vertices[slot + 1] = h * k;
-                vertices[slot + 2] = iz * pitchZ - halfZ;
-                vertices[slot + 3] = -slopeX / normalLength;
-                vertices[slot + 4] = 1 / normalLength;
-                vertices[slot + 5] = -slopeZ / normalLength;
-            }
-        }
+    createTarget(width, height, internal, filter) {
         const gl = this.gl;
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices);
-    }
-    location(name) {
-        if (this.locations.has(name)) {
-            return this.locations.get(name) ?? null;
+        const texture = gl.createTexture();
+        const framebuffer = gl.createFramebuffer();
+        if (!texture || !framebuffer) {
+            throw new Error('bslosh: could not create a dye-field render target');
         }
-        const location = this.gl.getUniformLocation(this.program, name);
-        this.locations.set(name, location);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, internal, width, height);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        // Completeness is checked once, here, never inside the frame: a driver that cannot render to a
+        // half-float target reads as a message at mount instead of a silently black canvas.
+        const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        if (status !== gl.FRAMEBUFFER_COMPLETE) {
+            throw new Error(`bslosh: a ${width}×${height} dye-field target is incomplete (0x${status.toString(16)}); `
+                + '?mode=water and ?preset=c4d_plume still work');
+        }
+        gl.viewport(0, 0, width, height);
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        return { texture, framebuffer, width, height };
+    }
+    createPair(width, height, internal, filter) {
+        const a = this.createTarget(width, height, internal, filter);
+        const b = this.createTarget(width, height, internal, filter);
+        const pair = {
+            read: a,
+            write: b,
+            width,
+            height,
+            swap() {
+                const previous = pair.read;
+                pair.read = pair.write;
+                pair.write = previous;
+            },
+        };
+        return pair;
+    }
+    location(pass, name) {
+        let cache = this.locations.get(pass.program);
+        if (!cache) {
+            cache = new Map();
+            this.locations.set(pass.program, cache);
+        }
+        if (cache.has(name)) {
+            return cache.get(name) ?? null;
+        }
+        const location = this.gl.getUniformLocation(pass.program, name);
+        cache.set(name, location);
         return location;
     }
-    u1f(name, value) {
-        const location = this.location(name);
+    u1f(pass, name, value) {
+        const location = this.location(pass, name);
         if (location) {
             this.gl.uniform1f(location, value);
         }
     }
-    u3f(name, colour) {
-        const location = this.location(name);
+    u1i(pass, name, value) {
+        const location = this.location(pass, name);
         if (location) {
-            this.gl.uniform3f(location, colour[0], colour[1], colour[2]);
+            this.gl.uniform1i(location, value);
         }
     }
-    u3v(name, data) {
-        const location = this.location(name);
+    u2f(pass, name, x, y) {
+        const location = this.location(pass, name);
         if (location) {
-            this.gl.uniform3fv(location, data);
+            this.gl.uniform2f(location, x, y);
         }
     }
-    /** Packs the eight liquids into `uBlob` (x, z, r) and `uCol` (the fixed palette). */
-    packBlobs(blobs) {
-        const blobData = this.blobData;
-        const colData = this.colData;
-        const slots = DYE_COLORS.length;
-        const count = Math.min(slots, blobs.length);
-        for (let i = 0; i < slots; i += 1) {
-            if (i < count) {
-                const blob = blobs[i];
-                blobData[i * 3] = blob.x;
-                blobData[i * 3 + 1] = blob.z;
-                blobData[i * 3 + 2] = blob.r;
-                colData[i * 3] = blob.color[0];
-                colData[i * 3 + 1] = blob.color[1];
-                colData[i * 3 + 2] = blob.color[2];
-            }
-            else {
-                // A short list never wins the nearest-blob search: far away, unit radius, black.
-                blobData[i * 3] = -99;
-                blobData[i * 3 + 1] = -99;
-                blobData[i * 3 + 2] = 1;
-                colData[i * 3] = 0;
-                colData[i * 3 + 1] = 0;
-                colData[i * 3 + 2] = 0;
-            }
+    u3f(pass, name, x, y, z) {
+        const location = this.location(pass, name);
+        if (location) {
+            this.gl.uniform3f(location, x, y, z);
         }
     }
-    /** One draw call: clear the canvas to the pool depth, then the whole dyed surface. */
-    draw(blobs) {
+    /** The drawing-buffer aspect the splat Gaussians are corrected by (`width / height` in x). */
+    aspect() {
+        const width = Math.max(1, this.gl.drawingBufferWidth);
+        const height = Math.max(1, this.gl.drawingBufferHeight);
+        return width / height;
+    }
+    bindTarget(target) {
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.framebuffer : null);
+        gl.viewport(0, 0, target ? target.width : Math.max(1, gl.drawingBufferWidth), target ? target.height : Math.max(1, gl.drawingBufferHeight));
+    }
+    texture(unit, texture) {
+        const gl = this.gl;
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+    }
+    /**
+     * `splatVelocity(u, v, dx, dy)`: an additive Gaussian of `(dx, dy)` in the velocity write target,
+     * `radius 0.004`, `blendFunc(ONE, ONE)`. UV coordinates, y up, aspect corrected in x.
+     */
+    splatVelocity(u, v, dx, dy) {
         if (this.disposed) {
             return;
         }
         const gl = this.gl;
-        const width = Math.max(1, gl.drawingBufferWidth);
-        const height = Math.max(1, gl.drawingBufferHeight);
-        this.sink.beginFrame();
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.viewport(0, 0, width, height);
+        gl.useProgram(this.splatPass.program);
+        gl.bindVertexArray(this.vao);
+        this.bindTarget(this.velocity.write);
+        gl.enable(gl.BLEND);
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        this.u3f(this.splatPass, 'uColor', dx, dy, 0);
+        this.u2f(this.splatPass, 'uPoint', u, v);
+        this.u2f(this.splatPass, 'uAspect', this.aspect(), 1);
+        this.u1f(this.splatPass, 'uRadius', DYE_FIELD_VELOCITY_SPLAT_RADIUS);
+        this.u1f(this.splatPass, 'uScale', 1);
+        // An FBO pass, not a canvas draw: the sink counts only the composite.
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.disable(gl.BLEND);
+        this.velocity.swap();
+    }
+    /** `splatDye(u, v, colour, radius)`: adds the Gaussian colour into the dye write target. */
+    splatDye(u, v, colour, radius) {
+        if (this.disposed) {
+            return;
+        }
+        const gl = this.gl;
+        gl.useProgram(this.splatDyePass.program);
+        gl.bindVertexArray(this.vao);
+        this.bindTarget(this.dye.write);
+        gl.disable(gl.BLEND);
+        this.texture(0, this.dye.read.texture);
+        this.u1i(this.splatDyePass, 'uTarget', 0);
+        this.u3f(this.splatDyePass, 'uColor', colour[0], colour[1], colour[2]);
+        this.u2f(this.splatDyePass, 'uPoint', u, v);
+        this.u2f(this.splatDyePass, 'uAspect', this.aspect(), 1);
+        this.u1f(this.splatDyePass, 'uRadius', radius);
+        this.u1f(this.splatDyePass, 'uScale', 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        this.dye.swap();
+    }
+    /**
+     * The boot seed: a `7 × 5` grid of dye splats, `x = 0.1 + gx * 0.13`, `y = 0.12 + gy * 0.19`,
+     * `radius 0.05`, palette index `(gy * 7 + gx + gx * 3) % 8`, so the first screen is full of
+     * colour and the rows overlap heavily.
+     */
+    seed() {
+        const slots = DYE_FIELD_PALETTE.length;
+        for (let gy = 0; gy < DYE_FIELD_SEED_ROWS; gy += 1) {
+            for (let gx = 0; gx < DYE_FIELD_SEED_COLUMNS; gx += 1) {
+                const u = DYE_FIELD_SEED_X0 + gx * DYE_FIELD_SEED_DX;
+                const v = DYE_FIELD_SEED_Y0 + gy * DYE_FIELD_SEED_DY;
+                const index = (gy * DYE_FIELD_SEED_COLUMNS + gx + gx * 3) % slots;
+                const colour = DYE_FIELD_PALETTE[index];
+                const gain = DYE_FIELD_SEED_GAIN;
+                this.splatDye(u, v, [colour[0] * gain, colour[1] * gain, colour[2] * gain], DYE_FIELD_SEED_RADIUS);
+            }
+        }
+    }
+    /**
+     * One frame: advect velocity, curl, vorticity confinement, divergence, `20` Jacobi pressure
+     * iterations, subtract the gradient, advect dye, then the one canvas composite. The canvas draw
+     * is the only call the sink sees.
+     */
+    draw() {
+        if (this.disposed) {
+            return;
+        }
+        const gl = this.gl;
+        const sim = DYE_FIELD_SIM;
+        const texel = 1 / sim;
         gl.disable(gl.DEPTH_TEST);
         gl.disable(gl.BLEND);
         gl.depthMask(false);
-        gl.clearColor(0.04, 0.06, 0.1, 1);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.useProgram(this.program);
-        this.u1f('uHalfX', this.halfX);
-        this.u1f('uHalfZ', this.halfZ);
-        this.u3f('uEye', DYE_EYE);
-        this.packBlobs(blobs);
-        this.u3v('uBlob', this.blobData);
-        this.u3v('uCol', this.colData);
         gl.bindVertexArray(this.vao);
-        this.sink.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_SHORT, 0);
+        // --- advect velocity ---
+        gl.useProgram(this.advectPass.program);
+        this.bindTarget(this.velocity.write);
+        this.texture(0, this.velocity.read.texture);
+        this.texture(1, this.velocity.read.texture);
+        this.u1i(this.advectPass, 'uSrc', 0);
+        this.u1i(this.advectPass, 'uVel', 1);
+        this.u1f(this.advectPass, 'uDt', DYE_FIELD_DT);
+        this.u1f(this.advectPass, 'uDiss', DYE_FIELD_VELOCITY_DISSIPATION);
+        this.u1f(this.advectPass, 'uScale', 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        this.velocity.swap();
+        // --- curl ---
+        gl.useProgram(this.curlPass.program);
+        this.bindTarget(this.curl);
+        this.texture(0, this.velocity.read.texture);
+        this.u1i(this.curlPass, 'uVel', 0);
+        this.u2f(this.curlPass, 'uTexel', texel, texel);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        // --- vorticity confinement ---
+        gl.useProgram(this.vorticityPass.program);
+        this.bindTarget(this.velocity.write);
+        this.texture(0, this.velocity.read.texture);
+        this.texture(1, this.curl.texture);
+        this.u1i(this.vorticityPass, 'uVel', 0);
+        this.u1i(this.vorticityPass, 'uCurl', 1);
+        this.u2f(this.vorticityPass, 'uTexel', texel, texel);
+        this.u1f(this.vorticityPass, 'uDt', DYE_FIELD_DT);
+        this.u1f(this.vorticityPass, 'uCurlStrength', DYE_FIELD_CURL_STRENGTH);
+        this.u1f(this.vorticityPass, 'uClamp', DYE_FIELD_VELOCITY_CLAMP);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        this.velocity.swap();
+        // --- divergence, then the Jacobi pressure solve ---
+        gl.useProgram(this.divergencePass.program);
+        this.bindTarget(this.divergence);
+        this.texture(0, this.velocity.read.texture);
+        this.u1i(this.divergencePass, 'uVel', 0);
+        this.u2f(this.divergencePass, 'uTexel', texel, texel);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.useProgram(this.pressurePass.program);
+        this.u1i(this.pressurePass, 'uPressure', 0);
+        this.u1i(this.pressurePass, 'uDivergence', 1);
+        this.u2f(this.pressurePass, 'uTexel', texel, texel);
+        for (let i = 0; i < DYE_FIELD_PRESSURE_ITERATIONS; i += 1) {
+            this.bindTarget(this.pressure.write);
+            this.texture(0, this.pressure.read.texture);
+            this.texture(1, this.divergence.texture);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            this.pressure.swap();
+        }
+        // --- subtract the pressure gradient ---
+        gl.useProgram(this.gradientPass.program);
+        this.bindTarget(this.velocity.write);
+        this.texture(0, this.pressure.read.texture);
+        this.texture(1, this.velocity.read.texture);
+        this.u1i(this.gradientPass, 'uPressure', 0);
+        this.u1i(this.gradientPass, 'uVel', 1);
+        this.u2f(this.gradientPass, 'uTexel', texel, texel);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        this.velocity.swap();
+        // --- advect the dye by the projected velocity ---
+        gl.useProgram(this.advectPass.program);
+        this.bindTarget(this.dye.write);
+        this.texture(0, this.dye.read.texture);
+        this.texture(1, this.velocity.read.texture);
+        this.u1i(this.advectPass, 'uSrc', 0);
+        this.u1i(this.advectPass, 'uVel', 1);
+        this.u1f(this.advectPass, 'uDt', DYE_FIELD_DT);
+        this.u1f(this.advectPass, 'uDiss', DYE_FIELD_DYE_DISSIPATION);
+        this.u1f(this.advectPass, 'uScale', 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        this.dye.swap();
+        // --- the one canvas draw ---
+        const width = Math.max(1, gl.drawingBufferWidth);
+        const height = Math.max(1, gl.drawingBufferHeight);
+        this.sink.beginFrame();
+        this.bindTarget(null);
+        gl.viewport(0, 0, width, height);
+        gl.useProgram(this.renderPass.program);
+        this.texture(0, this.dye.read.texture);
+        this.u1i(this.renderPass, 'uDye', 0);
+        this.sink.drawArrays(gl.TRIANGLES, 0, 3);
         this.sink.endFrame();
-        gl.bindVertexArray(null);
     }
     dispose() {
         if (this.disposed) {
@@ -1391,10 +1382,33 @@ export class DyeRenderer {
         }
         this.disposed = true;
         const gl = this.gl;
+        for (const target of [
+            this.velocity.read,
+            this.velocity.write,
+            this.dye.read,
+            this.dye.write,
+            this.curl,
+            this.divergence,
+            this.pressure.read,
+            this.pressure.write,
+        ]) {
+            gl.deleteFramebuffer(target.framebuffer);
+            gl.deleteTexture(target.texture);
+        }
         gl.deleteVertexArray(this.vao);
-        gl.deleteBuffer(this.vertexBuffer);
-        gl.deleteBuffer(this.indexBuffer);
-        gl.deleteProgram(this.program);
+        for (const pass of [
+            this.advectPass,
+            this.curlPass,
+            this.vorticityPass,
+            this.divergencePass,
+            this.pressurePass,
+            this.gradientPass,
+            this.splatPass,
+            this.splatDyePass,
+            this.renderPass,
+        ]) {
+            gl.deleteProgram(pass.program);
+        }
         this.locations.clear();
     }
 }

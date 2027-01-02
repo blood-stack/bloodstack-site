@@ -1,12 +1,19 @@
 /**
- * GLSL ES 3.00 sources for the six-pass SSFR renderer (plans/bslosh.md §6.8).
+ * GLSL ES 3.00 sources (plans/bslosh.md §6.8, docs/render-spec.md).
  *
+ * SSFR plume, six passes:
  * Pass 1 `depth`      half-res front-surface splat: encoded depth + speed + flow direction
  * Pass 2 `thickness`  half-res additive splat: thickness, weight and speed weight
  * Pass 3 `filter`     half-res narrow-range filter, horizontal (uniform `uDir = (1, 0)`)
  * Pass 4 `filter`     half-res narrow-range filter, vertical (`uDir = (0, 1)`)
  * Pass 5 `composite`  full-res fused: normals, AO, thin film, flank band, wash, tone map
  * Pass 6 `bloom`      canvas: one-draw half-res bloom of the composite result
+ *
+ * Water mode: one heightfield draw (`WATER_VERTEX` / `WATER_FRAGMENT`).
+ *
+ * Dye field (the default view, card `dye-field`): the advected-dye fluid, `DYE_FIELD_*`. Seven
+ * passes into half-float targets (advect velocity, curl, vorticity, divergence, pressure, gradient,
+ * advect dye), then one composite to the canvas.
  *
  * This module is data only. `web/src/ssfr.ts` owns the passes and the state.
  *
@@ -420,115 +427,215 @@ void main() {
 }
 `;
 /**
- * Dye mode (card `dye-renderer`): the whole canvas is the top-down pond, so the vertex shader maps
- * world `x`,`z` straight to clip space (no camera matrices) and the fragment blends the eight
- * overlapping liquids by a normalised top-3 weight mix. The ripple bends the dye through `n.xz`,
- * the meeting of two liquids is a soft `8%` marbling line rather than a seam, and Fresnel plus one
- * sharp specular put water sheen over the dye. Colours are the card's palette written in display
- * space, so there is no tone map.
+ * Dye field (card `dye-field`): the advected-dye fluid ported from the throwaway spike
+ * `/tmp/opencode/bslosh-spike/index.html`, at `docs/render-spec.md` "Dye field".
+ *
+ * The field is a pair of ping-pong grids in half float: velocity `256 × 256` `RGBA16F` (xy = the
+ * velocity in UV per second), dye `512 × 512` `RGBA16F` (rgb = the carried colour), plus `R16F`
+ * curl and divergence at velocity resolution and a `R16F` pressure pair. Every pass renders a
+ * full-screen triangle into a framebuffer; only the last composite draws to the canvas.
+ *
+ * Per frame: advect velocity (dissipation `0.995`), curl, vorticity confinement (`32`, velocity
+ * clamped to `±1.2`), divergence, `20` Jacobi pressure iterations, subtract the pressure gradient,
+ * advect dye (dissipation `0.993`). A splat adds a Gaussian into one ping-pong write target.
  */
-export const DYE_VERTEX = `${VERSION}precision highp float;
+/** Advect a source texture by a velocity texture: `uv = vUv - uDt * velocity * uScale`. */
+export const DYE_FIELD_ADVECT_FRAGMENT = `${VERSION}precision highp float;
 
-layout(location = 0) in vec3 aPosition;   // world x, y (surface height), z
-layout(location = 1) in vec3 aNormal;     // height-gradient normal
+in vec2 vUv;
 
-uniform float uHalfX;   // world half width; the canvas rectangle is x ∈ [-uHalfX, uHalfX]
-uniform float uHalfZ;   // world half height; z ∈ [-uHalfZ, uHalfZ]
-
-out vec3 vPos;
-out vec3 vNor;
-
-void main() {
-  vPos = aPosition;
-  vNor = aNormal;
-  // Top-down: world x/z are clip x/y, so the pond fills the canvas with no horizon.
-  gl_Position = vec4(aPosition.x / uHalfX, aPosition.z / uHalfZ, 0.0, 1.0);
-}
-`;
-export const DYE_FRAGMENT = `${VERSION}precision highp float;
-
-in vec3 vPos;
-in vec3 vNor;
-
-uniform vec3 uEye;          // the fixed view point above the pool
-uniform float uHalfX;
-uniform float uHalfZ;
-uniform vec3 uBlob[8];      // world x, z, radius per liquid
-uniform vec3 uCol[8];       // display-space palette colour per liquid
+uniform sampler2D uSrc;
+uniform sampler2D uVel;
+uniform float uDt;      // fixed 1/60 for both advections
+uniform float uDiss;    // velocity 0.995, dye 0.993
+uniform float uScale;   // 1.0: the velocity is already UV per second
 
 out vec4 fragColor;
 
-/**
- * The dyed pool blends, it never picks. Each liquid's weight is w = pow(max(0, 1 - d^2), 2) over
- * its normalized distance d = |p - centre| / r; the three largest weights are kept and normalised
- * to sum 1, and the colour is the RGB sum of those weights: navy beside amber reads green where
- * they overlap, so no pixel snaps to one liquid. Where the top two weights are within 0.12 of
- * each other the blend darkens by 8 per cent, a soft marbling line rather than a hard seam.
- */
-vec3 dyeAt(vec2 p) {
-  float w1 = 0.0;
-  float w2 = 0.0;
-  float w3 = 0.0;
-  int i1 = 0;
-  int i2 = 0;
-  int i3 = 0;
-  float nearest = 1e9;
-  int iNearest = 0;
-  for (int i = 0; i < 8; i += 1) {
-    vec2 d = p - uBlob[i].xy;
-    float q = length(d) / uBlob[i].z;
-    if (q < nearest) {
-      nearest = q;
-      iNearest = i;
-    }
-    float linear = max(0.0, 1.0 - q * q);
-    float w = linear * linear;
-    if (w > w1) {
-      w3 = w2;
-      i3 = i2;
-      w2 = w1;
-      i2 = i1;
-      w1 = w;
-      i1 = i;
-    } else if (w > w2) {
-      w3 = w2;
-      i3 = i2;
-      w2 = w;
-      i2 = i;
-    } else if (w > w3) {
-      w3 = w;
-      i3 = i;
-    }
-  }
-  float sum = w1 + w2 + w3;
-  if (!(sum > 0.0)) {
-    // Every weight is zero: the nearest liquid still owns the pixel.
-    return uCol[iNearest];
-  }
-  // Real RGB blend of the strongest three, normalised so the mix keeps the palette's vibrancy.
-  vec3 col = (uCol[i1] * w1 + uCol[i2] * w2 + uCol[i3] * w3) / sum;
-  float a1 = w1 / sum;
-  float a2 = w2 / sum;
-  float marble = smoothstep(0.12, 0.0, abs(a1 - a2));
-  return col * (1.0 - 0.08 * marble);
+void main() {
+  vec2 uv = vUv - uDt * texture(uVel, vUv).xy * uScale;
+  fragColor = texture(uSrc, uv) * uDiss;
 }
+`;
+/** Curl of the velocity field (`0.5 * (dv/dx - du/dy)`), the scalar vorticity confinement reads. */
+export const DYE_FIELD_CURL_FRAGMENT = `${VERSION}precision highp float;
+
+in vec2 vUv;
+
+uniform sampler2D uVel;
+uniform vec2 uTexel;   // 1 / velocity grid size
+
+out vec4 fragColor;
 
 void main() {
-  vec3 n = normalize(vNor);
-  vec3 V = normalize(uEye - vPos);
-  // The ripple bends the dye boundaries, so the colours slide alongside each other.
-  vec3 dye = dyeAt(vPos.xz + n.xz * 0.055);
+  float l = texture(uVel, vUv - vec2(uTexel.x, 0.0)).y;
+  float r = texture(uVel, vUv + vec2(uTexel.x, 0.0)).y;
+  float t = texture(uVel, vUv + vec2(0.0, uTexel.y)).x;
+  float b = texture(uVel, vUv - vec2(0.0, uTexel.y)).x;
+  fragColor = vec4(0.5 * (r - l - t + b), 0.0, 0.0, 1.0);
+}
+`;
+/**
+ * Vorticity confinement: the gradient of `|curl|` is normalised and scaled by the curl at the
+ * centre, so the small vortices a dissipation-heavy grid loses are put back. The velocity is
+ * clamped to `±1.2` UV per second, which bounds one frame's advection at `0.02` UV.
+ */
+export const DYE_FIELD_VORTICITY_FRAGMENT = `${VERSION}precision highp float;
 
-  float ndv = clamp(dot(n, V), 0.0, 1.0);
-  float fres = 0.02 + 0.98 * pow(1.0 - ndv, 4.0);
-  vec3 L = normalize(vec3(0.32, 0.90, 0.24));
-  float spec = pow(max(dot(reflect(-L, n), V), 0.0), 90.0) * 0.5;
+in vec2 vUv;
 
-  vec3 col = mix(dye, vec3(0.92, 0.96, 1.0), fres * 0.5) + vec3(spec);
-  // Vignette so the edges read as a deep pool.
-  float vig = clamp(1.0 - length(vec2(vPos.x / uHalfX, vPos.z / uHalfZ)) * 0.45, 0.0, 1.0);
-  col *= 0.82 + 0.18 * vig;
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+uniform sampler2D uVel;
+uniform sampler2D uCurl;
+uniform vec2 uTexel;
+uniform float uDt;
+uniform float uCurlStrength;   // 32
+uniform float uClamp;          // 1.2 UV/s
+
+out vec4 fragColor;
+
+void main() {
+  float l = abs(texture(uCurl, vUv - vec2(uTexel.x, 0.0)).x);
+  float r = abs(texture(uCurl, vUv + vec2(uTexel.x, 0.0)).x);
+  float t = abs(texture(uCurl, vUv + vec2(0.0, uTexel.y)).x);
+  float b = abs(texture(uCurl, vUv - vec2(0.0, uTexel.y)).x);
+  float c = texture(uCurl, vUv).x;
+  vec2 force = 0.5 * vec2(r - l, t - b);
+  force = normalize(force + 1e-5) * c;
+  vec2 vel = texture(uVel, vUv).xy;
+  vel = clamp(vel + force * uCurlStrength * uDt, -uClamp, uClamp);
+  fragColor = vec4(vel, 0.0, 1.0);
+}
+`;
+/** Divergence of the velocity field, the right-hand side of the pressure solve. */
+export const DYE_FIELD_DIVERGENCE_FRAGMENT = `${VERSION}precision highp float;
+
+in vec2 vUv;
+
+uniform sampler2D uVel;
+uniform vec2 uTexel;
+
+out vec4 fragColor;
+
+void main() {
+  float l = texture(uVel, vUv - vec2(uTexel.x, 0.0)).x;
+  float r = texture(uVel, vUv + vec2(uTexel.x, 0.0)).x;
+  float t = texture(uVel, vUv + vec2(0.0, uTexel.y)).y;
+  float b = texture(uVel, vUv - vec2(0.0, uTexel.y)).y;
+  fragColor = vec4(0.5 * (r - l + t - b), 0.0, 0.0, 1.0);
+}
+`;
+/** One Jacobi iteration `p = (l + r + t + b - div) / 4`; the host runs `20` of them. */
+export const DYE_FIELD_PRESSURE_FRAGMENT = `${VERSION}precision highp float;
+
+in vec2 vUv;
+
+uniform sampler2D uPressure;
+uniform sampler2D uDivergence;
+uniform vec2 uTexel;
+
+out vec4 fragColor;
+
+void main() {
+  float l = texture(uPressure, vUv - vec2(uTexel.x, 0.0)).x;
+  float r = texture(uPressure, vUv + vec2(uTexel.x, 0.0)).x;
+  float t = texture(uPressure, vUv + vec2(0.0, uTexel.y)).x;
+  float b = texture(uPressure, vUv - vec2(0.0, uTexel.y)).x;
+  float d = texture(uDivergence, vUv).x;
+  fragColor = vec4((l + r + t + b - d) * 0.25, 0.0, 0.0, 1.0);
+}
+`;
+/** `v -= 0.5 * grad(p)`: the projection that makes the field close to divergence free. */
+export const DYE_FIELD_GRADIENT_FRAGMENT = `${VERSION}precision highp float;
+
+in vec2 vUv;
+
+uniform sampler2D uPressure;
+uniform sampler2D uVel;
+uniform vec2 uTexel;
+
+out vec4 fragColor;
+
+void main() {
+  float l = texture(uPressure, vUv - vec2(uTexel.x, 0.0)).x;
+  float r = texture(uPressure, vUv + vec2(uTexel.x, 0.0)).x;
+  float t = texture(uPressure, vUv + vec2(0.0, uTexel.y)).x;
+  float b = texture(uPressure, vUv - vec2(0.0, uTexel.y)).x;
+  vec2 vel = texture(uVel, vUv).xy;
+  vel -= 0.5 * vec2(r - l, t - b);
+  fragColor = vec4(vel, 0.0, 1.0);
+}
+`;
+/**
+ * The velocity splat: `color * exp(-|d|^2 / uRadius) * uScale` with `d = (vUv - uPoint) * aspect`,
+ * drawn into the velocity write target with `blendFunc(ONE, ONE)` so it adds to what is already
+ * there. `uColor = (dx, dy, 0)` carries the pointer delta in UV per second.
+ */
+export const DYE_FIELD_SPLAT_FRAGMENT = `${VERSION}precision highp float;
+
+in vec2 vUv;
+
+uniform vec3 uColor;
+uniform vec2 uPoint;    // UV, y up
+uniform vec2 uAspect;   // (width / height, 1)
+uniform float uRadius;  // 0.004 velocity, 0.02 tap dye, 0.007 drag dye, 0.05 seed
+uniform float uScale;
+
+out vec4 fragColor;
+
+void main() {
+  vec2 d = (vUv - uPoint) * uAspect;
+  float fall = exp(-dot(d, d) / uRadius);
+  fragColor = vec4(uColor * fall * uScale, 1.0);
+}
+`;
+/**
+ * The dye splat: the same Gaussian, added to the colour already in the dye write target. The
+ * ping-pong pair means the shader reads `uTarget` and writes the sum, so a splat needs no
+ * blending state and the accumulated dye is never limited to `1`.
+ */
+export const DYE_FIELD_SPLAT_DYE_FRAGMENT = `${VERSION}precision highp float;
+
+in vec2 vUv;
+
+uniform sampler2D uTarget;
+uniform vec3 uColor;
+uniform vec2 uPoint;
+uniform vec2 uAspect;
+uniform float uRadius;
+uniform float uScale;
+
+out vec4 fragColor;
+
+void main() {
+  vec2 d = (vUv - uPoint) * uAspect;
+  float fall = exp(-dot(d, d) / uRadius) * uScale;
+  vec4 base = texture(uTarget, vUv);
+  fragColor = vec4(base.xyz + uColor * fall, base.a + fall);
+}
+`;
+/**
+ * The one canvas pass: `col = dye * 1.55 + ambient * (1 - lum) + floor`, a wet specular
+ * `pow(max(lum - 0.45, 0), 2) * 0.7` tinted `(0.82, 0.92, 1.0)`, and the vignette
+ * `0.82 + 0.18 * clamp(1 - length(vUv - 0.5) * 1.6, 0, 1)`.
+ */
+export const DYE_FIELD_RENDER_FRAGMENT = `${VERSION}precision highp float;
+
+in vec2 vUv;
+
+uniform sampler2D uDye;
+
+out vec4 fragColor;
+
+void main() {
+  vec3 dye = texture(uDye, vUv).rgb;
+  // A wet sheen so the carried colour reads as liquid, not paint.
+  float lum = dot(dye, vec3(0.299, 0.587, 0.114));
+  vec3 col = dye * 1.55 + vec3(0.03, 0.03, 0.06) * (1.0 - lum) + vec3(0.008, 0.008, 0.015);
+  float spec = pow(max(lum - 0.45, 0.0), 2.0) * 0.7;
+  col += vec3(0.82, 0.92, 1.0) * spec;
+  vec2 v = vUv - 0.5;
+  col *= 0.82 + 0.18 * clamp(1.0 - length(v) * 1.6, 0.0, 1.0);
+  fragColor = vec4(col, 1.0);
 }
 `;
 /** Pass 6: one-draw bloom of the composite result, straight to the canvas. */
