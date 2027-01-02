@@ -35,14 +35,21 @@ Not in scope: a repository, catalog/featured changes, the profile README,
 
 ## Verification
 
-- [ ] `node scripts/bflame-preview.mjs` writes both PNGs, 1280 × 640, under 1 MB.
-- [ ] `node plans/prototype-checks/inventory.test.mjs` exits 0.
-- [ ] `node --test tests/project-links.test.mjs` exits 0.
-- [ ] Local `plans/prototype` serve shows the fire live at `/bflame/` and the
-      image at `/bflame/social-preview.png`.
-- [ ] Blink `--all --audit` before deploy: fields fall back; after deploy every
-      field resolves and the card is served.
-- [ ] `node scripts/bflame-preview.mjs --verify` passes against the live URL.
+- [x] `node scripts/bflame-preview.mjs` wrote a 1280 × 640 card (211,806
+      bytes) plus `favicon.png` (512 px) and `apple-touch-icon.png` (180 px).
+- [x] `node plans/prototype-checks/inventory.test.mjs` exits 0.
+- [x] `node plans/prototype-checks/links.test.mjs` exits 0. The older
+      `tests/project-links.test.mjs` was already red before this change: it
+      predates `e57e110`, which moved the short-link check to
+      `plans/prototype-checks/links.test.mjs` and dropped bslosh, blunge and
+      burn from the redirect alternation.
+- [x] Local serve: `Live fire` at 1280 × 900 and 390 × 844, no horizontal
+      overflow, header logo rendered at 26 px.
+- [x] Blink `--all --audit` before deploy: title only, no image. After deploy:
+      title, description, site, image (1280 × 640, 211,806 bytes), favicon,
+      canonical and `summary_large_image` all resolve from their tags.
+- [x] `node scripts/bflame-preview.mjs --verify` passes against
+      `https://bloodstack.dev/bflame/`.
 
 ## Risks
 
@@ -54,7 +61,10 @@ Not in scope: a repository, catalog/featured changes, the profile README,
 
 ## Result
 
-Pending.
+Deployed from `560e05a`. `https://bloodstack.dev/bflame/` now serves the tags,
+`/bflame/social-preview.png` serves 211,806 bytes equal to the local card, and
+`/bflame/favicon.png` answers 200 `image/png`. The page head and header changed;
+renderer, shaders and body controls are untouched.
 
 ## Rollback
 
